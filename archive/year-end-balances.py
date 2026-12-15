@@ -7,7 +7,9 @@ not XLM held in contracts, claimable balances, or other assets.
 """
 
 import argparse
+import csv
 import json
+import sys
 from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -38,16 +40,16 @@ def getHistory(account):
     seen.add(cursor)
 
 
-def getBalance(history, complete, year):
+def getSnapshot(history, complete, year):
   cutoff = f"{year + 1}-01-01T00:00:00Z"
   for entry in history:
     if entry["ledger_close_time"] < cutoff:
       if entry["change_type"] == "removed":
-        return Decimal(0)
-      return Decimal(entry["entry"]["balance"]) / 10_000_000
+        return Decimal(0), entry
+      return Decimal(entry["entry"]["balance"]) / 10_000_000, entry
   if complete and history and history[-1]["change_type"] == "created":
-    return Decimal(0)
-  return None
+    return Decimal(0), history[-1]
+  return None, None
 
 
 def fmt(value):
@@ -58,6 +60,8 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("wallets", nargs="+", metavar="NAME=ACCOUNT")
   parser.add_argument("--start-year", type=int, help="First calendar year to display")
+  parser.add_argument("--csv", action="store_true", help="Output ungrouped decimal values as CSV")
+  parser.add_argument("--details", action="store_true", help="Report each balance source ledger, time, and transaction on stderr")
   args = parser.parse_args()
   accounts = {}
   for wallet in args.wallets:
@@ -74,19 +78,39 @@ def main():
 
   histories = {}
   for name, account in accounts.items():
-    print(f"Fetching {name}...", flush=True)
-    histories[name] = getHistory(account)
+    print(f"Fetching {name}...", file=sys.stderr, flush=True)
+    history, complete = getHistory(account)
+    histories[name] = history, complete
+    print(f"Retrieved {len(history)} account changes", file=sys.stderr, flush=True)
+    if not complete:
+      print(f"Warning: {name} reported incomplete historical coverage; pre-creation balances may be unknown.", file=sys.stderr)
 
   years = [int(entry["ledger_close_time"][:4])
            for history, _ in histories.values() for entry in history]
   firstYear = args.start_year if args.start_year is not None else min(years, default=lastYear)
   width = max(22, *(len(name) + 2 for name in accounts))
-  print("\nYEAR-END BALANCES (XLM, UTC)\n")
-  print(f"{'Year':<6}" + "".join(f"{name:>{width}}" for name in [*accounts, "Total"]))
+  columns = ["Year", *accounts, "Total"]
+  writer = csv.writer(sys.stdout) if args.csv else None
+  if writer:
+    writer.writerow(columns)
+  else:
+    print("\nYEAR-END BALANCES (XLM, UTC)\n")
+    print(f"{columns[0]:<6}" + "".join(f"{name:>{width}}" for name in columns[1:]))
   for year in range(firstYear, lastYear + 1):
-    balances = [getBalance(history, complete, year) for history, complete in histories.values()]
+    snapshots = [getSnapshot(history, complete, year) for history, complete in histories.values()]
+    balances = [balance for balance, _ in snapshots]
     total = None if None in balances else sum(balances, Decimal(0))
-    print(f"{year:<6}" + "".join(f"{fmt(value):>{width}}" for value in [*balances, total]))
+    if writer:
+      writer.writerow([year, *("Unknown" if value is None else f"{value:.7f}" for value in [*balances, total])])
+    else:
+      print(f"{year:<6}" + "".join(f"{fmt(value):>{width}}" for value in [*balances, total]))
+    if args.details:
+      for name, (balance, entry) in zip(accounts, snapshots):
+        if entry is None:
+          print(f"{year} {name}: unknown; no qualifying account record", file=sys.stderr)
+        else:
+          reason = "before creation" if entry["ledger_close_time"] >= f"{year + 1}-01-01T00:00:00Z" else entry["change_type"]
+          print(f"{year} {name}: {fmt(balance)} XLM ({reason}); ledger {entry['ledger']}; {entry['ledger_close_time']}; transaction {entry['tx_hash']}", file=sys.stderr)
 
 
 if __name__ == "__main__":
